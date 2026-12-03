@@ -67,53 +67,121 @@ input[type="text"]::placeholder{color:#888;}
 <div class="error" id="error"></div>
 </div>
 <script>
-const $ = id => document.getElementById(id),
-AWS_ID = "196233775518";
+const $ = id => document.getElementById(id);
 
-let cachedPrefixes = null;
+// Kick's web player now mints playback URLs with a POST (the old
+// kick.com/api/v1/video/{uuid} GET route was removed, it only answers DELETE).
+const PLAYBACK_API = "https://web.kick.com/api/v1/stream/";
+const corsProxy = "https://cors.viddastrage.workers.dev/corsproxy/?apiurl=";
 
 const show = (el, show = true) => el.classList.toggle('show', show);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
 const parse = url => {
-  const m = url.match(/kick\.com\/([^\/]+)\/videos\/([a-f0-9-]+)/);
+  const m = url.match(/kick\.com\/(?:([^\/?#]+)\/)?videos?\/([a-f0-9-]+)/i);
   if (!m) throw 'Invalid URL';
-  return {user: m[1], uuid: m[2]};
+  return {user: m[1] || null, uuid: m[2].toLowerCase()};
 };
 
 const getJSON = url => fetch(url).then(r => r.ok ? r.json() : Promise.reject(r.status));
 
-const corsProxy = "https://cors.viddastrage.workers.dev/corsproxy/?apiurl=";
-
 const testURL = async url => {
   try {
-    const response = await fetch(corsProxy + encodeURIComponent(url), { method: 'HEAD' });
-    return response.ok;
-  } catch (e) {
-    return false;
+    const r = await fetch(corsProxy + encodeURIComponent(url), { method: 'HEAD' });
+    return r.ok;
+  } catch (e) { return false; }
+};
+
+const formatSeconds = sec => {
+  const t = Math.floor(sec);
+  const p = n => String(n).padStart(2, '0');
+  return `${p(Math.floor(t / 3600))}:${p(Math.floor((t % 3600) / 60))}:${p(t % 60)}`;
+};
+
+const setLoaderText = text => { $('loaderText').textContent = text; };
+
+// Same request body the kick.com web player sends
+const playbackBody = (pageType, slug) => JSON.stringify({
+  video_player: {
+    player: { player_name: "web", player_version: "web", player_software: "IVS Player", player_software_version: "1.56.1" },
+    mux_sdk: { sdk_available: false },
+    pal_sdk: { sdk_available: false, nonce: "" },
+    datazoom_sdk: { sdk_available: false },
+    google_ads_sdk: { sdk_available: false }
+  },
+  video_session: {
+    page_type: pageType, player_remote_played: false, enable_sampling: false,
+    url_path: slug || "", autoplay_behaviour: "auto", play_muted: false, viewer_connection_type: ""
+  },
+  user_session: {
+    session_id: crypto.randomUUID(), player_device_id: crypto.randomUUID(),
+    browser_lang: "en", non_personalised_ads: false
   }
-};
+});
 
-const formatDate = s => {
-  const d = new Date(s);
-  return [d.getFullYear(), d.getMonth()+1, d.getDate(), d.getHours(), d.getMinutes()].join('/');
-};
-
-function formatDuration(minutes) {
-    const totalSeconds = Math.floor(minutes * 60);
-    const h = String(Math.floor(totalSeconds / 3600)).padStart(2, '0');
-    const m = String(Math.floor((totalSeconds % 3600) / 60)).padStart(2, '0');
-    const s = String(totalSeconds % 60).padStart(2, '0');
-    return `${h}:${m}:${s}`;
+// Try the API directly first, then through the CORS proxy
+async function postPlayback(uuid, pageType, slug) {
+  const url = PLAYBACK_API + uuid + '/playback';
+  const opts = { method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: playbackBody(pageType, slug) };
+  let lastErr = 'unknown error';
+  for (const u of [url, corsProxy + encodeURIComponent(url)]) {
+    try {
+      const r = await fetch(u, opts);
+      if (!r.ok) { lastErr = 'HTTP ' + r.status; continue; }
+      const d = await r.json();
+      if (d && typeof d.playback_url === 'object' && d.playback_url) return d;
+      lastErr = d?.message || 'no playback_url in response';
+    } catch (e) { lastErr = e.message || String(e); }
+  }
+  throw lastErr;
 }
 
-const extractThumbIDs = u => {
-  const m = u.match(/video_thumbnails\/([^\/]+)\/([^\/]+)\//);
-  if (!m) throw 'Thumbnail ID extraction failed';
-  return {session: m[1], segment: m[2]};
+const getPlayback = async (uuid, slug) => {
+  try { return await postPlayback(uuid, 'video', slug); }
+  catch (e) { return await postPlayback(uuid, 'channel', slug); }
 };
 
-const setLoaderText = text => {
-  $('loaderText').textContent = text;
-};
+const RAW_DIR = /(https?:\/\/stream\.kick\.com\/[^"\s]*?\/media\/hls\/)/;
+
+const resolveUrl = (base, ref) => { try { return new URL(ref, base).href; } catch (e) { return ref; } };
+
+// Fetch text directly, then through the CORS proxy
+async function fetchText(url) {
+  for (const u of [url, corsProxy + encodeURIComponent(url)]) {
+    try {
+      const r = await fetch(u);
+      if (r.ok) return await r.text();
+    } catch (e) {}
+  }
+  return null;
+}
+
+// Read a manifest and find the stream.kick.com ".../media/hls/" folder behind it
+async function rawPrefix(url) {
+  const direct = url.match(RAW_DIR);
+  if (direct) return direct[1];
+  const text = await fetchText(url);
+  if (!text) return null;
+  let m = text.match(RAW_DIR);
+  if (m) return m[1];
+  const variant = text.match(/#EXT-X-STREAM-INF:[^\r\n]*[\r\n]+([^\r\n#][^\r\n]*)/);
+  if (!variant) return null;
+  const vtext = await fetchText(resolveUrl(url, variant[1].trim()));
+  m = vtext && vtext.match(RAW_DIR);
+  return m ? m[1] : null;
+}
+
+// dvr = raw recording on stream.kick.com (no ads), vod = ad-stitched web.kick.com manifest
+async function pickUrl(pu) {
+  setLoaderText('Resolving stream.kick.com URL...');
+  for (const src of [pu.dvr, pu.vod].filter(Boolean)) {
+    const prefix = await rawPrefix(src);
+    if (prefix) return {url: prefix + 'master.m3u8', note: '✓ Direct stream.kick.com URL (no ads)'};
+  }
+  if (pu.dvr) return {url: pu.dvr, note: '⚠ Raw path not found, using DVR playlist'};
+  if (pu.vod) return {url: pu.vod, note: '⚠ Raw path not found, using web manifest (may include ads)'};
+  return null;
+}
 
 const gen = async () => {
   const url = $('vodUrl').value.trim();
@@ -123,101 +191,47 @@ const gen = async () => {
   setLoaderText('Fetching VOD data...');
 
   try {
-    const {user, uuid} = parse(url),
-          chan = await getJSON(`https://kick.com/api/v1/channels/${user}`);
-    let vod, ls;
-    try {
-      vod = await getJSON(`https://kick.com/api/v1/video/${uuid}`);
-      ls = vod.livestream;
-    } catch (e) {
-      const v2Videos = await getJSON(`https://kick.com/api/v2/channels/${user}/videos`);
-      const hexTimestamp = uuid.replace(/-/g, '').substring(0, 12);
-      const uuidTime = parseInt(hexTimestamp, 16);
-      const match = v2Videos.find(v => {
-        if (v.vod_id === uuid || v.video?.uuid === uuid) return true;
-        const videoTime = new Date(v.video?.created_at || v.created_at).getTime();
-        return Math.abs(videoTime - uuidTime) < 30000; // 30-second tolerance window
-      });
-      if (!match || !match.video?.uuid) throw 'VOD not found in database.';
-      vod = await getJSON(`https://kick.com/api/v1/video/${match.video.uuid}`);
-      ls = vod.livestream;
-    }
+    const {user, uuid} = parse(url);
+    const pb = await getPlayback(uuid, user);
+    const vs = pb.video_session || {};
 
-    if (!ls && chan.livestream?.video?.uuid === vod?.uuid) {
-      ls = chan.livestream;
-    }
-    
-    if (!vod) throw 'VOD not found';
+    const picked = await pickUrl(pb.playback_url);
+    if (!picked) throw 'No playable URL (VOD may be subscriber-only, deleted or expired)';
 
-    let m3u8 = null;
-    let urlSource = '';
+    // Optional extras (thumbnail, views, date) from the channel API; never fatal
+    const slug = user || vs.video_series;
+    let chan = null;
+    if (slug) { try { chan = await getJSON(`https://kick.com/api/v1/channels/${slug}`); } catch (e) {} }
+    const prev = (chan?.previous_livestreams || []).find(p => p.video?.uuid === uuid || p.vod_id === uuid);
 
-    if (vod.source) {
-      m3u8 = vod.source;
-      urlSource = '<div class="url-source">✓ Source URL from API</div>';
-    } else {
-      const thumb = ls?.thumbnail?.src || vod.thumbnail?.src || vod.thumbnail?.url;
-      const {session, segment} = extractThumbIDs(thumb);
-      const time = formatDate(ls?.created_at || ls?.start_time || vod.created_at || vod.start_time);
-      const ivsPath = `ivs/v1/${AWS_ID}/${session}/${time}/${segment}/media/hls/master.m3u8`;
+    const channel = chan?.slug || vs.video_series || slug || 'Untitled Channel';
+    const title = vs.video_title || prev?.session_title || 'Untitled Stream';
+    const thumb = typeof prev?.thumbnail === 'string' ? prev.thumbnail : (prev?.thumbnail?.src || '');
+    const durSec = Number(vs.video_duration) || (prev?.duration ? prev.duration / 1000 : 0);
+    const created = prev?.created_at || prev?.start_time;
+    const workingUrl = `https://kick.com/${channel}/videos/${uuid}`;
 
-      setLoaderText('Testing direct URL...');
-      const directURL = `https://stream.kick.com/${ivsPath}`;
-      if (await testURL(directURL)) {
-        m3u8 = directURL;
-        urlSource = '<div class="url-source">✓ Direct URL (no prefix)</div>';
-      } else {
-        setLoaderText('Fetching prefix list...');
-        try {
-          if (!cachedPrefixes) {
-            cachedPrefixes = await getJSON('https://raw.githubusercontent.com/mortyobnoxious/kickvod-extractor/refs/heads/main/prefixes.json');
-          }
-          
-          setLoaderText('Testing prefixes...');
-          for (const prefix of cachedPrefixes) {
-            const testURL_full = `https://stream.kick.com/${prefix}/${ivsPath}`;
-            if (await testURL(testURL_full)) {
-              m3u8 = testURL_full;
-              urlSource = `<div class="url-source">✓ Found with prefix: ${prefix}</div>`;
-              break;
-            }
-          }
-          
-          if (!m3u8) {
-            throw 'No working URL found with available prefixes';
-          }
-        } catch (e) {
-          throw 'Failed to fetch or test prefixes: ' + e;
-        }
-      }
-    }
-
-    let title = ls?.session_title || vod.session_title || 'Untitled Stream';
-    const thumb = typeof ls?.thumbnail === 'string' ? ls.thumbnail : (ls?.thumbnail?.src || vod?.thumbnail?.src || vod?.thumbnail?.url || '');
-    const realUuid = ls?.vod_id || uuid;
-    const workingUrl = `https://kick.com/${chan.slug}/videos/${realUuid}`;
-
-    $('urlSource').innerHTML = urlSource;
-    $('urlText').textContent = m3u8;
+    $('urlSource').innerHTML = `<div class="url-source">${esc(picked.note)}</div>`;
+    $('urlText').textContent = picked.url;
     $('vodInfo').innerHTML = `
-      <div class="vod-info-container" data-hash="${chan.slug} - ${title}">
-      <div class="vod-header">
-          <a href="${workingUrl}" target="_blank" rel="noopener noreferrer">
-            <img src="${thumb}" class="vod-thumbnail" onerror="this.style.display='none'">
+      <div class="vod-info-container" data-hash="${esc(channel + ' - ' + title)}">
+        <div class="vod-header">
+          <a href="${esc(workingUrl)}" target="_blank" rel="noopener noreferrer">
+            ${thumb ? `<img src="${esc(thumb)}" class="vod-thumbnail" onerror="this.style.display='none'">` : ''}
           </a>
           <div class="vod-title">
-            <h3><a href="https://kick.com/${chan.slug}" target="_blank" rel="noopener noreferrer">${chan.slug || 'Untitled Channel'}</a></h3>
-            <div class="title-text">${title}</div>
+            <h3><a href="https://kick.com/${esc(channel)}" target="_blank" rel="noopener noreferrer">${esc(channel)}</a></h3>
+            <div class="title-text">${esc(title)}</div>
           </div>
         </div>
         <div class="vod-stats">
-          <div class="stat-item"><div class="stat-label">Duration</div><div class="stat-value">${ls?.duration ? formatDuration(ls.duration/60000):'N/A'}</div></div>
-          <div class="stat-item"><div class="stat-label">Views</div><div class="stat-value">${(ls?.views||vod.views||0).toLocaleString('tr')}</div></div>
-          <div class="stat-item"><div class="stat-label">Status</div><div class="stat-value">${vod.status||'N/A'}</div></div>
-          <div class="stat-item"><div class="stat-label">Created</div><div class="stat-value">${new Date(ls?.created_at||vod.created_at).toLocaleString('tr')}</div></div>
+          <div class="stat-item"><div class="stat-label">Duration</div><div class="stat-value">${durSec ? formatSeconds(durSec) : 'N/A'}</div></div>
+          <div class="stat-item"><div class="stat-label">Category</div><div class="stat-value">${esc(vs.video_content_type || 'N/A')}</div></div>
+          <div class="stat-item"><div class="stat-label">Status</div><div class="stat-value">${esc(vs.video_stream_status || 'N/A')}</div></div>
+          <div class="stat-item"><div class="stat-label">Created</div><div class="stat-value">${created ? new Date(created).toLocaleString('tr') : 'N/A'}</div></div>
         </div>
         <div class="technical-info">
-          <div class="tech-item"><span class="tech-label">Video UUID:</span><span class="tech-value">${uuid}</span></div>
+          <div class="tech-item"><span class="tech-label">Video UUID:</span><span class="tech-value">${esc(uuid)}</span></div>
         </div>
       </div>`;
     show($('result'), 1);
@@ -232,20 +246,17 @@ const gen = async () => {
 
 document.addEventListener('DOMContentLoaded', () => {
   $('generate').onclick = gen;
-  $('vodUrl').onkeypress = e => {
-    if (e.key === 'Enter') {
-      gen()
-    }
+  $('vodUrl').onkeypress = e => { if (e.key === 'Enter') gen(); };
+
+  document.querySelector('.hash-btn').onclick = () => {
+    const c = document.querySelector('.vod-info-container');
+    if (!c) return;
+    const hashString = `#\\/${c.getAttribute('data-hash')}`;
+    const el = $('urlText');
+    el.textContent = el.textContent.includes(hashString)
+      ? el.textContent.replace(hashString, '')
+      : el.textContent + hashString;
   };
-  
-  document.querySelector('.hash-btn').onclick = (e) => {
-    let t = document.querySelector('.vod-info-container').getAttribute('data-hash');
-    const hashString = `#\\/${t}`;
-    const urlElement = $('urlText');
-    urlElement.textContent = urlElement.textContent.includes(hashString)
-        ? urlElement.textContent.replace(hashString, '')
-        : urlElement.textContent + hashString;
-  }
 
   document.querySelector('.copy-btn').onclick = () => navigator.clipboard.writeText($('urlText').textContent).then(() => {
     const btn = document.querySelector('.copy-btn');
@@ -253,9 +264,8 @@ document.addEventListener('DOMContentLoaded', () => {
     setTimeout(() => btn.textContent = 'Copy', 2000);
   });
   document.querySelector('.play-btn').onclick = () => window.open(`https://playhls.com/?url=${encodeURIComponent($('urlText').textContent)}`, '_blank');
-  
-  const hash = window.location.hash.substring(1);
-  const params = new URLSearchParams(hash);
+
+  const params = new URLSearchParams(window.location.hash.substring(1));
   const urlParam = params.get('url');
   if (urlParam) {
     $('vodUrl').value = decodeURIComponent(urlParam);
