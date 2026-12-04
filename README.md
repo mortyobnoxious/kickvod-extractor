@@ -1,6 +1,6 @@
 # Kick VOD Extractor
 
-A simple tool that extracts the HLS `master.m3u8` URL from any Kick.com VOD, including sub-only videos.
+A simple tool that extracts the HLS `master.m3u8` URL from any Kick.com VOD, including sub-only (not working right now) videos.
 
 [Use Online](https://htmlpreview.github.io/?https://github.com/mortyobnoxious/kickvod-extractor/blob/main/kickvod-extractor.html)
 
